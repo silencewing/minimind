@@ -24,6 +24,10 @@ class MiniMindConfig(PretrainedConfig):
         self.head_dim = kwargs.get("head_dim", self.hidden_size // self.num_attention_heads)
         self.use_ngla = kwargs.get("use_ngla", False)
         self.ngla_state_dim = kwargs.get("ngla_state_dim", self.head_dim)
+        self.use_wmb = kwargs.get("use_wmb", False)
+        self.wmb_state_dim = kwargs.get("wmb_state_dim", self.head_dim)
+        self.loss_type = kwargs.get("loss_type", "cross_entropy")
+        self.use_compile = kwargs.get("use_compile", False)
         self.hidden_act = kwargs.get("hidden_act", 'silu')
         self.intermediate_size = kwargs.get("intermediate_size", math.ceil(hidden_size * math.pi / 64) * 64)
         self.max_position_embeddings = kwargs.get("max_position_embeddings", 32768)
@@ -186,9 +190,13 @@ class MiniMindBlock(nn.Module):
     def __init__(self, layer_id: int, config: MiniMindConfig):
         super().__init__()
         self.use_ngla = config.use_ngla
+        self.use_wmb = config.use_wmb
         if config.use_ngla:
             from .ngla import NGLA
             self.self_attn = NGLA(config)
+        elif config.use_wmb:
+            from .wmb import WeightModulatedBlock
+            self.self_attn = WeightModulatedBlock(config)
         else:
             self.self_attn = Attention(config)
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -228,7 +236,12 @@ class MiniMindModel(nn.Module):
         batch_size, seq_length = input_ids.shape
         if hasattr(past_key_values, 'layers'): past_key_values = None
         past_key_values = past_key_values or [None] * len(self.layers)
-        start_pos = 0 if self.config.use_ngla else (past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0)
+        if self.config.use_ngla:
+            start_pos = 0
+        elif self.config.use_wmb:
+            start_pos = past_key_values[0].shape[1] if past_key_values[0] is not None else 0
+        else:
+            start_pos = past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0
         hidden_states = self.dropout(self.embed_tokens(input_ids))
         if self.config.use_ngla:
             position_embeddings = None
@@ -262,6 +275,8 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
         self.lm_head = nn.Linear(self.config.hidden_size, self.config.vocab_size, bias=False)
         if self.config.tie_word_embeddings: self.model.embed_tokens.weight = self.lm_head.weight
         self.post_init()
+        if self.config.use_compile:
+            self.model = torch.compile(self.model)
 
     def forward(self, input_ids, attention_mask=None, past_key_values=None, use_cache=False, logits_to_keep=0, labels=None, **kwargs):
         hidden_states, past_key_values, aux_loss = self.model(input_ids, attention_mask, past_key_values, use_cache, **kwargs)
@@ -270,7 +285,15 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
         loss = None
         if labels is not None:
             x, y = logits[..., :-1, :].contiguous(), labels[..., 1:].contiguous()
-            loss = F.cross_entropy(x.view(-1, x.size(-1)), y.view(-1), ignore_index=-100)
+            if self.config.loss_type == "log_linear":
+                # Robust cross-entropy: per-token cross-entropy is passed through
+                # LogLinearLoss, so hard tokens (large per-token loss) are
+                # down-weighted logarithmically while easy tokens stay linear.
+                from .loss import LogLinearLoss
+                ce = F.cross_entropy(x.view(-1, x.size(-1)), y.view(-1), ignore_index=-100, reduction="none")
+                loss = LogLinearLoss()(ce, torch.zeros_like(ce))
+            else:
+                loss = F.cross_entropy(x.view(-1, x.size(-1)), y.view(-1), ignore_index=-100)
         return MoeCausalLMOutputWithPast(loss=loss, aux_loss=aux_loss, logits=logits, past_key_values=past_key_values, hidden_states=hidden_states)
     
     # https://github.com/jingyaogong/minimind/discussions/611
@@ -284,6 +307,8 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
         for _ in range(max_new_tokens):
             if self.config.use_ngla:
                 past_len = input_ids.shape[1] - 1 if past_key_values else 0
+            elif self.config.use_wmb:
+                past_len = past_key_values[0].shape[1] if past_key_values else 0
             else:
                 past_len = past_key_values[0][0].shape[1] if past_key_values else 0
             outputs = self.forward(input_ids[:, past_len:], attention_mask, past_key_values, use_cache=use_cache, **kwargs)
