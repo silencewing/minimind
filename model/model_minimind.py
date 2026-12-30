@@ -26,6 +26,15 @@ class MiniMindConfig(PretrainedConfig):
         self.ngla_state_dim = kwargs.get("ngla_state_dim", self.head_dim)
         self.use_wmb = kwargs.get("use_wmb", False)
         self.wmb_state_dim = kwargs.get("wmb_state_dim", self.head_dim)
+        self.wmb_norm = kwargs.get("wmb_norm", "rms")
+        self.use_ba = kwargs.get("use_ba", False)
+        self.ba_dim = kwargs.get("ba_dim", self.hidden_size // 2)
+        self.ba_heads = kwargs.get("ba_heads", self.num_attention_heads)
+        self.ba_kv_heads = kwargs.get("ba_kv_heads", self.num_key_value_heads)
+        self.use_qk = kwargs.get("use_qk", False)
+        self.qk_dim = kwargs.get("qk_dim", self.hidden_size)
+        self.qk_heads = kwargs.get("qk_heads", self.num_attention_heads)
+        self.qk_kv_heads = kwargs.get("qk_kv_heads", self.num_key_value_heads)
         self.loss_type = kwargs.get("loss_type", "cross_entropy")
         self.use_compile = kwargs.get("use_compile", False)
         self.hidden_act = kwargs.get("hidden_act", 'silu')
@@ -191,12 +200,20 @@ class MiniMindBlock(nn.Module):
         super().__init__()
         self.use_ngla = config.use_ngla
         self.use_wmb = config.use_wmb
+        self.use_ba = config.use_ba
+        self.use_qk = config.use_qk
         if config.use_ngla:
             from .ngla import NGLA
             self.self_attn = NGLA(config)
         elif config.use_wmb:
             from .wmb import WeightModulatedBlock
             self.self_attn = WeightModulatedBlock(config)
+        elif config.use_ba:
+            from .ba import BottleneckAttention
+            self.self_attn = BottleneckAttention(config)
+        elif config.use_qk:
+            from .qk import QKAttention
+            self.self_attn = QKAttention(config)
         else:
             self.self_attn = Attention(config)
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -227,8 +244,9 @@ class MiniMindModel(nn.Module):
         self.dropout = nn.Dropout(config.dropout)
         self.layers = nn.ModuleList([MiniMindBlock(l, config) for l in range(self.num_hidden_layers)])
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        if not config.use_ngla:
-            freqs_cos, freqs_sin = precompute_freqs_cis(dim=config.head_dim, end=config.max_position_embeddings, rope_base=config.rope_theta, rope_scaling=config.rope_scaling)
+        if not config.use_ngla and not config.use_qk:
+            rope_dim = config.ba_dim // config.ba_heads if config.use_ba else config.head_dim
+            freqs_cos, freqs_sin = precompute_freqs_cis(dim=rope_dim, end=config.max_position_embeddings, rope_base=config.rope_theta, rope_scaling=config.rope_scaling)
             self.register_buffer("freqs_cos", freqs_cos, persistent=False)
             self.register_buffer("freqs_sin", freqs_sin, persistent=False)
 
@@ -238,17 +256,18 @@ class MiniMindModel(nn.Module):
         past_key_values = past_key_values or [None] * len(self.layers)
         if self.config.use_ngla:
             start_pos = 0
-        elif self.config.use_wmb:
+        elif self.config.use_wmb or self.config.use_ba or self.config.use_qk:
             start_pos = past_key_values[0].shape[1] if past_key_values[0] is not None else 0
         else:
             start_pos = past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0
         hidden_states = self.dropout(self.embed_tokens(input_ids))
-        if self.config.use_ngla:
+        if self.config.use_ngla or self.config.use_qk:
             position_embeddings = None
         else:
             # Recompute RoPE buffers lost during meta-device init (transformers>=5.x)
             if self.freqs_cos[0, 0] == 0:
-                freqs_cos, freqs_sin = precompute_freqs_cis(dim=self.config.head_dim, end=self.config.max_position_embeddings, rope_base=self.config.rope_theta, rope_scaling=self.config.rope_scaling)
+                rope_dim = self.config.ba_dim // self.config.ba_heads if self.config.use_ba else self.config.head_dim
+                freqs_cos, freqs_sin = precompute_freqs_cis(dim=rope_dim, end=self.config.max_position_embeddings, rope_base=self.config.rope_theta, rope_scaling=self.config.rope_scaling)
                 self.freqs_cos, self.freqs_sin = freqs_cos.to(hidden_states.device), freqs_sin.to(hidden_states.device)
             position_embeddings = (self.freqs_cos[start_pos:start_pos + seq_length], self.freqs_sin[start_pos:start_pos + seq_length])
         presents = []
@@ -305,9 +324,9 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
         finished = torch.zeros(input_ids.shape[0], dtype=torch.bool, device=input_ids.device)
         if streamer: streamer.put(input_ids.cpu())
         for _ in range(max_new_tokens):
-            if self.config.use_ngla:
+            if self.config.use_ngla or self.config.use_qk:
                 past_len = input_ids.shape[1] - 1 if past_key_values else 0
-            elif self.config.use_wmb:
+            elif self.config.use_wmb or self.config.use_ba:
                 past_len = past_key_values[0].shape[1] if past_key_values else 0
             else:
                 past_len = past_key_values[0][0].shape[1] if past_key_values else 0

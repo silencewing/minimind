@@ -91,6 +91,17 @@ if __name__ == "__main__":
     parser.add_argument('--use_moe', default=0, type=int, choices=[0, 1], help="是否使用MoE架构（0=否，1=是）")
     parser.add_argument('--use_ngla', action='store_true', help="是否使用NGLA替代标准注意力（A/B实验唯一开关）")
     parser.add_argument('--ngla_state_dim', default=None, type=int, help="NGLA state维度（默认: head_dim）")
+    parser.add_argument('--use_ba', action='store_true', help="是否使用BA替代标准注意力（A/B实验唯一开关）")
+    parser.add_argument('--ba_dim', default=None, type=int, help="BA压缩维度（默认: hidden_size // 2）")
+    parser.add_argument('--ba_heads', default=None, type=int, help="BA头数（默认: num_attention_heads）")
+    parser.add_argument('--ba_kv_heads', default=None, type=int, help="BA KV头数（默认: num_key_value_heads）")
+    parser.add_argument('--use_wmb', action='store_true', help="是否使用WMB替代标准注意力（A/B实验唯一开关）")
+    parser.add_argument('--wmb_state_dim', default=None, type=int, help="WMB state维度（默认: head_dim）")
+    parser.add_argument('--wmb_norm', default=None, type=str, help="WMB归一化方式（默认: rms，可选 rms/max/l1）")
+    parser.add_argument('--use_qk', action='store_true', help="是否使用QK替代标准注意力（A/B实验唯一开关）")
+    parser.add_argument('--qk_dim', default=None, type=int, help="QK压缩维度（默认: hidden_size）")
+    parser.add_argument('--qk_heads', default=None, type=int, help="QK头数（默认: num_attention_heads）")
+    parser.add_argument('--qk_kv_heads', default=None, type=int, help="QK KV头数（默认: num_key_value_heads）")
     parser.add_argument('--seed', default=42, type=int, help="随机种子（DDP下每个rank为seed+rank，每轮为seed+epoch）")
     parser.add_argument("--data_path", type=str, default="../dataset/pretrain_t2t_mini.jsonl", help="预训练数据路径")
     parser.add_argument('--from_weight', default='none', type=str, help="基于哪个权重训练，为none则从头开始")
@@ -100,7 +111,7 @@ if __name__ == "__main__":
     parser.add_argument("--use_compile", default=0, type=int, choices=[0, 1], help="是否使用torch.compile加速（0=否，1=是）")
     args = parser.parse_args()
 
-    variant = 'ngla' if args.use_ngla else 'std'
+    variant = 'ngla' if args.use_ngla else ('ba' if args.use_ba else ('wmb' if args.use_wmb else ('qk' if args.use_qk else 'std')))
 
     local_rank = init_distributed_mode()
     if dist.is_initialized(): args.device = f"cuda:{local_rank}"
@@ -115,6 +126,28 @@ if __name__ == "__main__":
     )
     if args.ngla_state_dim is not None:
         config_kwargs['ngla_state_dim'] = args.ngla_state_dim
+    if args.use_ba:
+        config_kwargs['use_ba'] = True
+        if args.ba_dim is not None:
+            config_kwargs['ba_dim'] = args.ba_dim
+        if args.ba_heads is not None:
+            config_kwargs['ba_heads'] = args.ba_heads
+        if args.ba_kv_heads is not None:
+            config_kwargs['ba_kv_heads'] = args.ba_kv_heads
+    if args.use_wmb:
+        config_kwargs['use_wmb'] = True
+        if args.wmb_state_dim is not None:
+            config_kwargs['wmb_state_dim'] = args.wmb_state_dim
+        if args.wmb_norm is not None:
+            config_kwargs['wmb_norm'] = args.wmb_norm
+    if args.use_qk:
+        config_kwargs['use_qk'] = True
+        if args.qk_dim is not None:
+            config_kwargs['qk_dim'] = args.qk_dim
+        if args.qk_heads is not None:
+            config_kwargs['qk_heads'] = args.qk_heads
+        if args.qk_kv_heads is not None:
+            config_kwargs['qk_kv_heads'] = args.qk_kv_heads
     lm_config = MiniMindConfig(**config_kwargs)
     ckp_data = lm_checkpoint(lm_config, weight=f'{args.save_weight}_{variant}', save_dir='../checkpoints') if args.from_resume == 1 else None
     Logger(f'Variant: {variant} (use_ngla={args.use_ngla}), config: {lm_config}')
